@@ -33,6 +33,7 @@ struct AppState {
     agent: Arc<AgentRuntime>,
     mcp_server: Mutex<Option<McpServer>>,
     mcp_error: Mutex<String>,
+    mcp_retry: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -1839,11 +1840,21 @@ const MCP_MAX_BODY: usize = 6 * 1024 * 1024;
 
 struct McpServer {
     stop: Arc<AtomicBool>,
+    shutdown: Arc<Mutex<Option<TcpStream>>>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for McpServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut shutdown) = self.shutdown.lock() {
+            if let Some(shutdown) = shutdown.take() {
+                let _ = shutdown.shutdown(Shutdown::Both);
+            }
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -1901,9 +1912,9 @@ fn mcp_token() -> Result<String, String> {
 
 fn stop_mcp_server(state: &AppState) {
     if let Ok(mut server) = state.mcp_server.lock() {
-        if let Some(server) = server.take() {
-            server.stop.store(true, Ordering::Relaxed);
-        }
+        // Dropping the server closes its wake-up socket and joins the accept loop,
+        // so a subsequent bind cannot race with the old listener thread.
+        drop(server.take());
     }
     if let Ok(mut pending) = state.agent.approvals.lock() {
         for (_, sender) in pending.drain() {
@@ -1919,6 +1930,7 @@ fn stop_mcp_server(state: &AppState) {
 
 fn sync_mcp_server(app: &tauri::AppHandle, state: &AppState) -> Result<(), String> {
     stop_mcp_server(state);
+    state.mcp_retry.store(false, Ordering::Relaxed);
     let settings = mcp_settings(app)?;
     if !settings["enabled"].as_bool().unwrap_or(false) {
         *state.mcp_error.lock().map_err(|e| e.to_string())? = String::new();
@@ -1929,6 +1941,91 @@ fn sync_mcp_server(app: &tauri::AppHandle, state: &AppState) -> Result<(), Strin
         return Ok(());
     }
     let token = mcp_token()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    state.mcp_retry.store(true, Ordering::Relaxed);
+    let thread_stop = stop.clone();
+    let app_handle = app.clone();
+    let ssh = state.ssh.clone();
+    let ptys = state.ptys.clone();
+    let agent = state.agent.clone();
+    let active_clients = Arc::new(AtomicUsize::new(0));
+    let shutdown = Arc::new(Mutex::new(None));
+    let thread_slot: Arc<Mutex<Option<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    let retry_stop = thread_stop.clone();
+    let retry_app = app_handle.clone();
+    let retry_ssh = ssh;
+    let retry_ptys = ptys;
+    let retry_agent = agent;
+    let retry_clients = active_clients;
+    let retry_enabled = state.mcp_retry.clone();
+    let retry_error = app_handle.clone();
+    let retry_shutdown = shutdown.clone();
+    let retry_thread = thread_slot.clone();
+    let supervisor = thread::spawn(move || {
+        let mut backoff = Duration::from_millis(250);
+        while retry_enabled.load(Ordering::Relaxed) && !retry_stop.load(Ordering::Relaxed) {
+            thread::sleep(if retry_thread.lock().map(|slot| slot.is_some()).unwrap_or(false) {
+                Duration::from_millis(50)
+            } else {
+                backoff
+            });
+            let finished = retry_thread.lock().map(|slot| {
+                slot.as_ref().map(|thread| thread.is_finished()).unwrap_or(true)
+            }).unwrap_or(false);
+            if !finished { continue; }
+            if let Ok(mut slot) = retry_thread.lock() {
+                if let Some(thread) = slot.take() { let _ = thread.join(); }
+            }
+            if retry_stop.load(Ordering::Relaxed) { break; }
+            match start_mcp_listener(
+                retry_stop.clone(), token.clone(), retry_app.clone(), retry_ssh.clone(), retry_ptys.clone(), retry_agent.clone(), retry_clients.clone(),
+            ) {
+                Ok((new_shutdown, new_thread)) => {
+                    if let Ok(mut socket) = retry_shutdown.lock() { *socket = Some(new_shutdown); }
+                    if let Ok(mut slot) = retry_thread.lock() { *slot = Some(new_thread); }
+                    backoff = Duration::from_millis(250);
+                    if let Some(state) = retry_error.try_state::<AppState>() {
+                        if let Ok(mut current) = state.mcp_error.lock() { current.clear(); }
+                    }
+                }
+                Err(error) => {
+                    if let Some(state) = retry_error.try_state::<AppState>() {
+                        if let Ok(mut current) = state.mcp_error.lock() {
+                            *current = if error.contains("ocupado") {
+                                error
+                            } else {
+                                format!("No se pudo reconectar MCP al puerto {MCP_PORT}: {error}")
+                            };
+                        }
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(10));
+                }
+            }
+        }
+        if let Ok(mut slot) = retry_thread.lock() {
+            if let Some(thread) = slot.take() { let _ = thread.join(); }
+        }
+    });
+    // The supervisor owns retries from the first bind attempt onward. Store a harmless
+    // placeholder socket; it is replaced by the real wake-up connection after bind.
+    *state.mcp_server.lock().map_err(|e| e.to_string())? = Some(McpServer {
+        stop,
+        shutdown,
+        thread: Some(supervisor),
+    });
+    *state.mcp_error.lock().map_err(|e| e.to_string())? = String::new();
+    Ok(())
+}
+
+fn start_mcp_listener(
+    stop: Arc<AtomicBool>,
+    token: String,
+    app: tauri::AppHandle,
+    ssh: Arc<Mutex<HashMap<String, SshConnection>>>,
+    ptys: Arc<Mutex<HashMap<String, LocalPty>>>,
+    agent: Arc<AgentRuntime>,
+    active_clients: Arc<AtomicUsize>,
+) -> Result<(TcpStream, thread::JoinHandle<()>), String> {
     let listener = TcpListener::bind(("127.0.0.1", MCP_PORT)).map_err(|error| {
         if error.kind() == std::io::ErrorKind::AddrInUse {
             format!("El puerto {MCP_PORT} está ocupado por otro programa.")
@@ -1936,15 +2033,10 @@ fn sync_mcp_server(app: &tauri::AppHandle, state: &AppState) -> Result<(), Strin
             error.to_string()
         }
     })?;
-    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-    let stop = Arc::new(AtomicBool::new(false));
+    let shutdown = TcpStream::connect(("127.0.0.1", MCP_PORT)).map_err(|e| e.to_string())?;
+    shutdown.set_nodelay(true).map_err(|e| e.to_string())?;
     let thread_stop = stop.clone();
-    let app_handle = app.clone();
-    let ssh = state.ssh.clone();
-    let ptys = state.ptys.clone();
-    let agent = state.agent.clone();
-    let active_clients = Arc::new(AtomicUsize::new(0));
-    thread::spawn(move || {
+    let thread = thread::spawn(move || {
         while !thread_stop.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, _)) => {
@@ -1955,7 +2047,7 @@ fn sync_mcp_server(app: &tauri::AppHandle, state: &AppState) -> Result<(), Strin
                         continue;
                     }
                     let token = token.clone();
-                    let app = app_handle.clone();
+                    let app = app.clone();
                     let ssh = ssh.clone();
                     let ptys = ptys.clone();
                     let agent = agent.clone();
@@ -1966,16 +2058,11 @@ fn sync_mcp_server(app: &tauri::AppHandle, state: &AppState) -> Result<(), Strin
                         handle_mcp_client(stream, token, app, ssh, ptys, agent, stop);
                     });
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(50));
-                }
                 Err(_) => break,
             }
         }
     });
-    *state.mcp_server.lock().map_err(|e| e.to_string())? = Some(McpServer { stop });
-    *state.mcp_error.lock().map_err(|e| e.to_string())? = String::new();
-    Ok(())
+    Ok((shutdown, thread))
 }
 
 fn mcp_state_json(app: &tauri::AppHandle, state: &AppState) -> Result<serde_json::Value, String> {
@@ -2176,6 +2263,14 @@ fn request_mcp_approval(
         .lock()
         .map_err(|e| e.to_string())?
         .insert(request_id.clone(), sender);
+    // Approval is shown as a dialog inside the main window. Bring that window forward
+    // before emitting the event so requests are visible if the app was minimized or behind
+    // another window.
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
     if let Err(error) = app.emit(
         "agent:approval",
         serde_json::json!([request_id, title, detail, tab]),
@@ -2676,10 +2771,23 @@ fn mcp_rpc(
         })),
         "ping" => Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{}})),
         "tools/list" => Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"tools":mcp_tools()}})),
-        "tools/call" => Some(match mcp_tool_call(params, app, ssh, ptys, agent) {
-            Ok(result) => serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}),
-            Err(error) => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":format!("Error: {error}")}],"isError":true}}),
-        }),
+        "tools/call" => {
+            // MCP wraps a tool's inputs in params.arguments. Keep the tool name alongside
+            // those inputs for mcp_tool_call, which dispatches by `name` and reads the
+            // tool-specific fields from the same object.
+            let mut arguments = params
+                .get("arguments")
+                .and_then(serde_json::Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(name) = params.get("name") {
+                arguments.insert("name".into(), name.clone());
+            }
+            Some(match mcp_tool_call(&serde_json::Value::Object(arguments), app, ssh, ptys, agent) {
+                Ok(result) => serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}),
+                Err(error) => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":format!("Error: {error}")}],"isError":true}}),
+            })
+        },
         _ => Some(mcp_error(&id, -32601, "Método no soportado")),
     };
     if request.get("id").is_none() { None } else { result }

@@ -1,7 +1,7 @@
 {
   "name": "mi-terminal",
   "productName": "Mi Terminal",
-  "version": "0.5.0",
+  "version": "0.5.2",
   "private": true,
   "packageManager": "pnpm@12.21.0",
   "engines": {

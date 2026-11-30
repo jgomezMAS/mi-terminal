@@ -1,6 +1,6 @@
 [package]
 name = "mi-terminal"
-version = "0.5.0"
+version = "0.5.2"
 description = "Cliente SSH con pestañas, SFTP y túneles"
 authors = ["Pato Leigh"]
 edition = "2021"
